@@ -21,9 +21,42 @@ total_packets = [0]  # Heartbeat counter to prove the card is alive (list for mu
 last_dbm = None
 last_dbm_time = None
 
-# Recent events buffer for display (last 15 events shown)
-recent_events = deque(maxlen=15)
-MAX_HEADER_APS = 10  # Show top N APs in live header
+# Per-device activity tracker (MAC -> stats)
+# Replaces the old recent_events deque with deduplicated per-device rows
+active_devices = {}  # MAC -> {name, signal, prev_signal, last_seen, first_seen, event_count, last_event, spike_time, spike_delta}
+SPIKE_THRESHOLD = 8  # dBm jump that counts as a "spike"
+MAX_HEADER_APS = 999  # Show ALL APs in live header
+MAX_RECENT_DEVICES = 999  # Show ALL recent devices
+
+def update_device(mac, name, signal, event_type):
+    """Update or create a device entry in active_devices."""
+    now = datetime.now()
+    if mac in active_devices:
+        dev = active_devices[mac]
+        prev_signal = dev['signal']
+        dev['signal'] = signal
+        dev['last_seen'] = now
+        dev['event_count'] += 1
+        dev['last_event'] = event_type
+        if name and name != mac:
+            dev['name'] = name
+        # Detect signal spike
+        if signal is not None and prev_signal is not None:
+            delta = abs(signal - prev_signal)
+            if delta >= SPIKE_THRESHOLD:
+                dev['spike_time'] = now
+                dev['spike_delta'] = f"{prev_signal}->{signal}"
+    else:
+        active_devices[mac] = {
+            'name': name or mac,
+            'signal': signal,
+            'first_seen': now,
+            'last_seen': now,
+            'event_count': 1,
+            'last_event': event_type,
+            'spike_time': None,
+            'spike_delta': None,
+        }
 
 # Initialize target CSV
 with open(CSV_TARGET, mode='w', newline='') as f:
@@ -86,14 +119,13 @@ def redraw_dashboard():
     lines.append(f" LIVE DASHBOARD | Pkts: {total_packets[0]} | APs: {len(known_aps)} | Target ({TARGET_MAC}): {target_status}")
     lines.append(f" Single CSV: {CSV_TARGET}  |  Peer CSV: {CSV_NEARBY}")
     lines.append(f"{'='*95}")
-    lines.append(f"  {'#':>3}  {'SSID':<22}  {'dBm':>4}  {'Last Seen':<9}  {'Ago':>5}  {'Avg Int':>8}  {'Beacons':>7}")
-    lines.append(f"  {'-'*3}  {'-'*22}  {'-'*4}  {'-'*9}  {'-'*5}  {'-'*8}  {'-'*7}")
+    lines.append(f"  {'#':>3}  {'SSID':<18} {'BSSID':<18} {'dBm':>4} {'Ago':>5} {'AvgInt':>7} {'Bkns':>5} {'Events':>6} {'Last Event':<12} {'Spike':<18}")
+    lines.append(f"  {'-'*3}  {'-'*18} {'-'*18} {'-'*4} {'-'*5} {'-'*7} {'-'*5} {'-'*6} {'-'*12} {'-'*18}")
     
     if known_aps:
         sorted_aps = sorted(known_aps.items(), key=lambda x: x[1]['signal'] if x[1]['signal'] is not None else -999, reverse=True)
         for i, (bssid, info) in enumerate(sorted_aps[:MAX_HEADER_APS], 1):
             sig_str = f"{info['signal']}" if info['signal'] is not None else "N/A"
-            last_ts = info['last_seen'].strftime('%H:%M:%S')
             ago = (now - info['last_seen']).total_seconds()
             ago_str = f"{ago:.0f}s"
             total_time = (info['last_seen'] - info['first_seen']).total_seconds()
@@ -101,18 +133,49 @@ def redraw_dashboard():
                 avg_str = f"{total_time / (info['beacon_count'] - 1):.1f}s"
             else:
                 avg_str = "N/A"
-            lines.append(f"  {i:>3}. {info['ssid'][:22]:<22}  {sig_str:>4}  {last_ts:<9}  {ago_str:>5}  {avg_str:>8}  {info['beacon_count']:>7}")
+            # Cross-reference with active_devices for event/spike info
+            dev = active_devices.get(bssid, {})
+            evt_count = dev.get('event_count', 0)
+            last_evt = dev.get('last_event', '')[:12]
+            if dev.get('spike_time'):
+                spike_ago = (now - dev['spike_time']).total_seconds()
+                spike_str = f"{dev['spike_delta']} ({spike_ago:.0f}s)"
+            else:
+                spike_str = ""
+            lines.append(f"  {i:>3}. {info['ssid'][:18]:<18} {bssid:<18} {sig_str:>4} {ago_str:>5} {avg_str:>7} {info['beacon_count']:>5} {evt_count:>6} {last_evt:<12} {spike_str:<18}")
         if len(sorted_aps) > MAX_HEADER_APS:
             lines.append(f"       ... and {len(sorted_aps) - MAX_HEADER_APS} more APs")
     
     lines.append(f"{'='*95}")
-    lines.append(f" RECENT EVENTS")
+    lines.append(f" ACTIVE DEVICES (non-beacon traffic)")
     lines.append(f"{'='*95}")
-    lines.append(f"{'TIME':<8} | {'DIR':<3} | {'DEVICE':<25} | {'EVENT':<12} | {'SIGNAL'}")
-    lines.append(f"{'-'*75}")
+    lines.append(f"  {'MAC':<18} {'Name':<18} {'dBm':>4} {'Last':>5} {'AvgInt':>7} {'Events':>6} {'Last Event':<12} {'Spike':<15}")
+    lines.append(f"  {'-'*18} {'-'*18} {'-'*4} {'-'*5} {'-'*7} {'-'*6} {'-'*12} {'-'*15}")
     
-    for event_line in recent_events:
-        lines.append(event_line)
+    if active_devices:
+        # Sort by most recently seen
+        sorted_devs = sorted(active_devices.items(), key=lambda x: x[1]['last_seen'], reverse=True)
+        for mac, dev in sorted_devs[:MAX_RECENT_DEVICES]:
+            sig_str = f"{dev['signal']}" if dev['signal'] is not None else "N/A"
+            ago = (now - dev['last_seen']).total_seconds()
+            ago_str = f"{ago:.0f}s"
+            total_time = (dev['last_seen'] - dev['first_seen']).total_seconds()
+            if dev['event_count'] > 1:
+                avg_int = f"{total_time / (dev['event_count'] - 1):.1f}s"
+            else:
+                avg_int = "N/A"
+            # Spike info
+            if dev['spike_time']:
+                spike_ago = (now - dev['spike_time']).total_seconds()
+                spike_str = f"{dev['spike_delta']} ({spike_ago:.0f}s ago)"
+            else:
+                spike_str = ""
+            name_display = dev['name'][:18] if dev['name'] != mac else ""
+            lines.append(f"  {mac:<18} {name_display:<18} {sig_str:>4} {ago_str:>5} {avg_int:>7} {dev['event_count']:>6} {dev['last_event']:<12} {spike_str:<15}")
+        if len(sorted_devs) > MAX_RECENT_DEVICES:
+            lines.append(f"       ... and {len(sorted_devs) - MAX_RECENT_DEVICES} more devices")
+    else:
+        lines.append("  (no non-beacon traffic yet)")
     
     sys.stdout.write("\n".join(lines) + "\n")
     sys.stdout.flush()
@@ -168,8 +231,6 @@ def packet_handler(pkt):
                 known_aps[bssid]['beacon_count'] += 1
                 # Only display + log when signal actually changes
                 if prev_signal != ap_signal:
-                    event_line = f"{time_str} | --- | {ssid[:20]:<20} (AP)  | AP_SIG       | {prev_signal} -> {ap_signal} dBm"
-                    recent_events.append(event_line)
                     log_nearby(bssid, "broadcast", ssid, "BEACON", "SIGNAL_CHANGE", ap_signal)
             else:
                 known_aps[bssid] = {
@@ -179,8 +240,6 @@ def packet_handler(pkt):
                     'last_seen': now,
                     'beacon_count': 1,
                 }
-                event_line = f"{time_str} | +++ | {ssid[:20]:<20} (NEW) | AP_NEW       | {ap_signal} dBm"
-                recent_events.append(event_line)
                 log_nearby(bssid, "broadcast", ssid, "BEACON", "NEW", ap_signal)
         return  # Beacons are handled, skip to next packet
 
@@ -230,11 +289,12 @@ def packet_handler(pkt):
     # Resolve name via BSSID
     name = known_aps[bssid]['ssid'] if bssid in known_aps else bssid
 
-    # --- 3. Log to nearby CSV ---
+    # --- 3. Log to nearby CSV + update device tracker ---
     if log_this:
         log_nearby(src_mac, dst_mac, name, frame_type, event_type, signal)
+        update_device(src_mac, name, signal, event_type)
 
-    # --- 4. If target is involved, also log to target CSV + display ---
+    # --- 4. If target is involved, also log to target CSV ---
     macs = [src_mac, dst_mac, bssid]
     if TARGET_MAC not in macs:
         return
@@ -242,11 +302,8 @@ def packet_handler(pkt):
     # Track target signal changes
     if signal is not None:
         now = datetime.now()
-        if last_dbm is None:
-            recent_events.append(f">>> [INIT] Target first seen at {signal} dBm (Time: {now.strftime('%H:%M:%S')})")
-        elif signal != last_dbm:
-            seconds_ago = (now - last_dbm_time).total_seconds()
-            recent_events.append(f">>> [SIGNAL CHANGE] {last_dbm} -> {signal} dBm | {seconds_ago:.1f}s ago | {now.strftime('%H:%M:%S')}")
+        if last_dbm is not None and signal != last_dbm:
+            pass  # Signal change tracked in update_device now
         last_dbm = signal
         last_dbm_time = now
 
@@ -265,8 +322,7 @@ def packet_handler(pkt):
     time_str = datetime.now().strftime("%H:%M:%S")
     dbm_str = str(signal) if signal is not None else "N/A"
     bucket = f"-{(abs(signal) // 10) * 10}s" if signal else "N/A"
-    event_line = f"{time_str} | {direction:<3} | {other_device} | {event_type:<12} | {dbm_str:>3} dBm  [Bucket: {bucket}]"
-    recent_events.append(event_line)
+    update_device(TARGET_MAC, f"TARGET", signal, event_type)
     log_target(direction, other_device.strip(), event_type, signal)
 
 def print_ap_summary():
