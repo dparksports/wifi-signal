@@ -4,10 +4,26 @@ from scapy.all import sniff, Dot11Beacon, Dot11
 from wifi_common import (IFACE, TARGET_MAC, extract_signal, ensure_monitor_mode,
                          start_hopper, SPIKE_THRESHOLD, mac_oui)
 import sys
+import os
 import csv
 import math
 from datetime import datetime
 from collections import defaultdict, deque
+
+OUI_COLORS = [
+    "\033[91m",  # Red
+    "\033[92m",  # Green
+    "\033[93m",  # Yellow
+    "\033[94m",  # Blue
+    "\033[95m",  # Magenta
+    "\033[96m",  # Cyan
+]
+
+def get_oui_color(oui):
+    if not oui:
+        return ""
+    idx = sum(ord(c) for c in oui) % len(OUI_COLORS)
+    return OUI_COLORS[idx]
 
 SESSION_TIME = datetime.now().strftime("%Y%m%d_%H%M%S")
 CSV_PEER = f"peer_{SESSION_TIME}.csv"
@@ -171,13 +187,20 @@ def redraw():
     lines.append(f" Single CSV: {CSV_SINGLE}  |  Peer CSV: {CSV_PEER}")
     lines.append(f"{'='*120}")
 
-    hdr = (f"{' ' * 3}{'OUI Grp':<9} {'MAC':<18} {'Name':<16} {'dBm':>4} {'Trd':>3} "
+    hdr = (f"   {'MAC':<18} {'Name':<16} {'dBm':>4} {'Trd':>3} "
            f"{'[Min..Max]':>12} {'Ago':>5} {'AvgInt':>7} {'Evts':>5} "
            f"{'Spikes':>6} {'Pattern':<16} {'Close':>5} {'Last Event':<12}")
     lines.append(hdr)
-    lines.append(f"   {'-'*136}")
+    lines.append(f"   {'-'*125}")
 
     if active_devices:
+        try:
+            term_height = os.get_terminal_size().lines
+        except OSError:
+            term_height = 40  # Fallback
+        lines_avail = max(10, term_height - 15)  # Leave room for header/footer
+        lines_used = 0
+
         # Group by OUI, sort groups by most recent activity
         oui_groups = defaultdict(list)
         for mac, dev in active_devices.items():
@@ -188,9 +211,12 @@ def redraw():
                                reverse=True)
 
         for oui, members in sorted_groups:
-            members.sort(key=lambda x: x[1]['last_seen'], reverse=True)
-            first_in_group = True
+            if lines_used >= lines_avail:
+                break
+            members.sort(key=lambda x: (x[1]['spike_count'], x[1]['last_seen']), reverse=True)
             for mac, dev in members:
+                if lines_used >= lines_avail:
+                    break
                 sig = dev['signal']
                 sig_str = f"{sig}" if sig is not None else "N/A"
                 trend = get_trend(dev)
@@ -226,19 +252,23 @@ def redraw():
                 else:
                     prefix = "   "
 
-                if first_in_group:
-                    oui_label = f"\033[96m{oui:<9}\033[0m"
+                mac_padded = f"{mac:<18}"
+                if len(mac) >= 8 and mac != "BROADCAST":
+                    c = get_oui_color(oui)
+                    mac_colored = f"{c}{mac_padded[:8]}\033[0m{mac_padded[8:]}"
                 else:
-                    oui_label = " " * 9
-                first_in_group = False
+                    mac_colored = mac_padded
 
                 lines.append(
-                    f"{prefix}{oui_label} {mac:<18} {dev['name'][:16]:<16} {sig_str:>4} "
+                    f"{prefix}{mac_colored} {dev['name'][:16]:<16} {sig_str:>4} "
                     f"{trend:>3} {range_str:>12} {ago_str:>5} {avg_int:>7} "
                     f"{dev['event_count']:>5} {spike_count:>6} {pattern:<16} "
                     f"{close_count:>5} {dev['last_event']:<12}"
                 )
-            lines.append("")
+                lines_used += 1
+            if lines_used < lines_avail:
+                lines.append("")
+                lines_used += 1
 
         # Close approach alert section
         close_devices = [(m, d) for m, d in active_devices.items() if d['close_count'] > 0]
