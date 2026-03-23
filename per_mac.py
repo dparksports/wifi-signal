@@ -86,7 +86,7 @@ def ensure_mac_csv(mac):
         csv.writer(f).writerow([
             "Records", "Timestamp", "dBm", "Min", "Max",
             "Trend", "Avo", "AvgInt", "Events", "Spikes",
-            "Pattern", "Close", "Last_Event", "Source", "Destination"
+            "Pattern", "Close", "Last_Event", "Source", "Destination", "Motion"
         ])
     mac_csv_initialized.add(mac)
 
@@ -110,6 +110,8 @@ def append_mac_csv(mac, dev, signal, event_type, src_mac=None, dst_mac=None):
     else:
         avg_int = ""
 
+    motion_label, _ = get_motion_status(dev)
+
     filepath = os.path.join(MAC_LOG_DIR, safe_mac_filename(mac))
     with open(filepath, mode='a', newline='') as f:
         csv.writer(f).writerow([
@@ -127,7 +129,8 @@ def append_mac_csv(mac, dev, signal, event_type, src_mac=None, dst_mac=None):
             dev['close_count'],
             dev['last_event'],
             src_mac if src_mac else "",
-            dst_mac if dst_mac else ""
+            dst_mac if dst_mac else "",
+            motion_label
         ])
 
 
@@ -252,6 +255,39 @@ def get_spike_pattern(dev):
         return f"~{avg:.0f}s irregular"
 
 
+def get_motion_status(dev):
+    """Classify device motion from signal variance and spike patterns.
+    Returns (label, ansi_color) tuple."""
+    hist = dev['signal_history']
+    signals = [s for _, s in hist]
+    
+    if len(signals) < 4:
+        return ("", "")
+    
+    # Compute standard deviation of recent signal readings
+    mean = sum(signals) / len(signals)
+    variance = sum((s - mean) ** 2 for s in signals) / len(signals)
+    std = math.sqrt(variance)
+    
+    # Compute signal range
+    sig_range = max(signals) - min(signals)
+    
+    # Check for periodic spike pattern
+    pattern = get_spike_pattern(dev)
+    is_periodic = pattern and "PERIODIC" in pattern
+    
+    # Classification thresholds:
+    # MOVING: high std dev (>5) or wide range (>15) — indicates physical movement
+    # PERIODIC: spike pattern detected — regular approach/departure cycle
+    # STATIC: low variance — stationary device
+    if std > 5 or sig_range > 15:
+        return ("MOVING", "\033[91m")   # Red
+    elif is_periodic:
+        return ("PERIODIC", "\033[93m") # Yellow
+    else:
+        return ("STATIC", "\033[92m")   # Green
+
+
 # ── Dashboard ──────────────────────────────────────────────────────────────
 def redraw():
     now = datetime.now()
@@ -267,7 +303,7 @@ def redraw():
 
     hdr = (f" {'MAC':<18}{'Name':<14}{'dBm':>5}{'Trd':>4}"
            f"{'Min':>5}{'Max':>5}{'Avg':>5}{'Int(s)':>8}"
-           f"{'Evts':>6}{'Spik':>5} {'Pattern':<16}"
+           f"{'Evts':>6}{'Spik':>5} {'Pattern':<16}{'Motion':<10}"
            f"{'LastEvent':<14} {'Source':<18}{'Destination':<18}")
     lines.append(hdr)
 
@@ -310,6 +346,8 @@ def redraw():
 
                 pattern = get_spike_pattern(dev) or ""
                 spike_count = dev['spike_count']
+                motion_label, motion_color = get_motion_status(dev)
+                motion_str = f"{motion_color}{motion_label:<10}\033[0m" if motion_color else f"{motion_label:<10}"
                 src = dev.get('last_src') or ""
                 if src == "ff:ff:ff:ff:ff:ff": src = "ff"
                 dst = dev.get('last_dst') or ""
@@ -327,7 +365,7 @@ def redraw():
                 lines.append(
                     f" {mac_colored}{dev['name'][:14]:<14}{sig_colored}{trend:>4}"
                     f"{mn_str:>5}{mx_str:>5}{avo_str:>5}{avg_int:>8}"
-                    f"{dev['event_count']:>6}{spike_count:>5} {pattern:<16}"
+                    f"{dev['event_count']:>6}{spike_count:>5} {pattern:<16}{motion_str}"
                     f"{dev['last_event']:<14} {src:<18}{dst:<18}"
                 )
             
