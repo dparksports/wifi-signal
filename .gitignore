@@ -1,18 +1,3 @@
-# Virtual Environments
-venv/
-env/
-.venv/
-ENV/
-
-# Python Cache files
+mac_logs_*/
 __pycache__/
-*.py[cod]
-*$py.class
-
-# OS generated files
-.DS_Store
-Thumbs.db
-target_events_*.csv
-single_*.csv
-peer_*.csv
-nearby_wifi_*.csv
+*.pyc
