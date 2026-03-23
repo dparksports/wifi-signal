@@ -143,6 +143,9 @@ def keyboard_listener():
             elif ch == 'i':
                 sort_mode = 'min'
                 redraw()
+            elif ch == 'o':
+                sort_mode = 'oui'
+                redraw()
             elif ch == '\x03':  # Ctrl+C
                 os.kill(os.getpid(), signal.SIGINT)
                 break
@@ -264,7 +267,7 @@ def redraw():
     lines.append(
         f" Pkts:{total_packets[0]}  Devs:{len(active_devices)}  "
         f"Target:{target_status}  {now.strftime('%H:%M:%S')}  "
-        f"Sort:[{sort_mode.upper()}] s/e/m/i  Logs:{MAC_LOG_DIR}/"
+        f"Sort:[{sort_mode.upper()}] s/e/m/i/o  Logs:{MAC_LOG_DIR}/"
     )
 
     hdr = (f" {'MAC':<18}{'Name':<14}{'dBm':>5}{'Trd':>4}"
@@ -280,9 +283,12 @@ def redraw():
             key = mac[3:8] if len(mac) >= 8 and mac != "BROADCAST" else mac
             oui_groups[key].append((mac, dev))
 
-        sorted_groups = sorted(oui_groups.items(),
-                               key=lambda g: max(d['last_seen'] for _, d in g[1]),
-                               reverse=True)
+        if sort_mode == 'oui':
+            sorted_groups = sorted(oui_groups.items(), key=lambda g: g[0])
+        else:
+            sorted_groups = sorted(oui_groups.items(),
+                                   key=lambda g: max(d['last_seen'] for _, d in g[1]),
+                                   reverse=True)
 
         devs = []
         for oui, members in sorted_groups:
@@ -294,6 +300,8 @@ def redraw():
                 members.sort(key=lambda x: (x[1]['signal_max'] if x[1]['signal_max'] is not None else -999, x[1]['last_seen']), reverse=True)
             elif sort_mode == 'min':
                 members.sort(key=lambda x: (x[1]['signal_min'] if x[1]['signal_min'] is not None else 999, x[1]['last_seen']), reverse=False)
+            elif sort_mode == 'oui':
+                members.sort(key=lambda x: x[1]['last_seen'], reverse=True)
             
             devs.extend(members)
 
