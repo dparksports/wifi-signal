@@ -11,6 +11,8 @@ import threading
 import termios
 import tty
 import signal
+import zlib
+import re
 from datetime import datetime
 from collections import defaultdict, deque
 
@@ -23,23 +25,28 @@ SIGNAL_HISTORY_SIZE = 20
 PERIODIC_TOLERANCE = 0.35
 SPIKE_THRESHOLD_LOCAL = SPIKE_THRESHOLD  # from wifi_common (8 dBm)
 
-sort_mode = 'spikes'
-
-# ── OUI Colors ──────────────────────────────────────────────────────────────
-OUI_COLORS = [
-    "\033[91m",  # Red
-    "\033[92m",  # Green
-    "\033[93m",  # Yellow
-    "\033[94m",  # Blue
-    "\033[95m",  # Magenta
-    "\033[96m",  # Cyan
+# ── Colors ──────────────────────────────────────────────────────────────
+_CODES = [
+    91, 92, 93, 94, 95, 96,        # Standard brights
+    196, 202, 208, 214, 220, 226,  # Reds => Yellows
+    118, 154, 46, 82,              # Greens
+    51, 45, 39, 33,                # Cyans => Blues
+    201, 198, 161, 135             # Magentas => Purples
 ]
+GROUP_COLORS = [f"\033[{c}m" if c < 100 else f"\033[38;5;{c}m" for c in _CODES]
 
-def get_oui_color(oui):
-    if not oui:
+def get_group_color(key):
+    if not key:
         return ""
-    idx = sum(ord(c) for c in oui) % len(OUI_COLORS)
-    return OUI_COLORS[idx]
+    idx = zlib.crc32(key.encode('utf-8')) % len(GROUP_COLORS)
+    return GROUP_COLORS[idx]
+
+def get_group_key(mac, name):
+    """Extract a common prefix to group related APs (e.g. 'Network' and 'Network_EXT')."""
+    if not name or name == mac or name in ("BROADCAST", "TARGET", "unknown", "<Hidden>"):
+        return mac[3:8] if len(mac) >= 8 and mac != "BROADCAST" else mac
+    base_name = re.sub(r'(_EXT|-guest|-5G|-2\.4G|_5G2|_2G| 5G)$', '', name, flags=re.IGNORECASE)
+    return base_name.lower()
 
 def get_dbm_color(sig):
     if sig is None:
@@ -124,29 +131,13 @@ def append_mac_csv(mac, dev, signal, event_type, dst_mac=None):
 
 # ── Keyboard listener ──────────────────────────────────────────────────────
 def keyboard_listener():
-    global sort_mode
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
     try:
         tty.setraw(sys.stdin.fileno())
         while True:
             ch = sys.stdin.read(1).lower()
-            if ch == 's':
-                sort_mode = 'spikes'
-                redraw()
-            elif ch == 'e':
-                sort_mode = 'events'
-                redraw()
-            elif ch == 'm':
-                sort_mode = 'max'
-                redraw()
-            elif ch == 'i':
-                sort_mode = 'min'
-                redraw()
-            elif ch == 'o':
-                sort_mode = 'oui'
-                redraw()
-            elif ch == '\x03':  # Ctrl+C
+            if ch == '\x03':  # Ctrl+C
                 os.kill(os.getpid(), signal.SIGINT)
                 break
     finally:
@@ -267,7 +258,7 @@ def redraw():
     lines.append(
         f" Pkts:{total_packets[0]}  Devs:{len(active_devices)}  "
         f"Target:{target_status}  {now.strftime('%H:%M:%S')}  "
-        f"Sort:[{sort_mode.upper()}] s/e/m/i/o  Logs:{MAC_LOG_DIR}/"
+        f"Logs:{MAC_LOG_DIR}/"
     )
 
     hdr = (f" {'MAC':<18}{'Name':<14}{'dBm':>5}{'Trd':>4}"
@@ -277,75 +268,65 @@ def redraw():
     lines.append(hdr)
 
     if active_devices:
-        oui_groups = defaultdict(list)
+        dash_groups = defaultdict(list)
         for mac, dev in active_devices.items():
-            # Group by 2nd and 3rd bytes (mac[3:8]) to catch virtual BSSIDs (e.g. 42:37:86 and 46:37:86)
-            key = mac[3:8] if len(mac) >= 8 and mac != "BROADCAST" else mac
-            oui_groups[key].append((mac, dev))
+            if mac == "BROADCAST":
+                dash_groups["BROADCAST"].append((mac, dev))
+            else:
+                key = get_group_key(mac, dev['name'])
+                dash_groups[key].append((mac, dev))
 
-        if sort_mode == 'oui':
-            sorted_groups = sorted(oui_groups.items(), key=lambda g: g[0])
-        else:
-            sorted_groups = sorted(oui_groups.items(),
-                                   key=lambda g: max(d['last_seen'] for _, d in g[1]),
-                                   reverse=True)
+        # Always sort groups alphabetically by their group key
+        sorted_groups = sorted(dash_groups.items(), key=lambda g: g[0])
 
-        devs = []
-        for oui, members in sorted_groups:
-            if sort_mode == 'spikes':
-                members.sort(key=lambda x: (x[1]['spike_count'], x[1]['last_seen']), reverse=True)
-            elif sort_mode == 'events':
-                members.sort(key=lambda x: (x[1]['event_count'], x[1]['last_seen']), reverse=True)
-            elif sort_mode == 'max':
-                members.sort(key=lambda x: (x[1]['signal_max'] if x[1]['signal_max'] is not None else -999, x[1]['last_seen']), reverse=True)
-            elif sort_mode == 'min':
-                members.sort(key=lambda x: (x[1]['signal_min'] if x[1]['signal_min'] is not None else 999, x[1]['last_seen']), reverse=False)
-            elif sort_mode == 'oui':
-                members.sort(key=lambda x: x[1]['last_seen'], reverse=True)
+        for group_idx, (group_key, members) in enumerate(sorted_groups):
+            # Sort internally by Name (ascending), then fallback to last_seen descending
+            members.sort(key=lambda x: (x[1]['name'].lower(), -x[1]['last_seen'].timestamp()))
             
-            devs.extend(members)
+            for mac, dev in members:
+                sig = dev['signal']
+                sig_str = f"{sig}" if sig is not None else "N/A"
+                c_sig = get_dbm_color(sig)
+                sig_colored = f"{c_sig}{sig_str:>5}\033[0m" if c_sig else f"{sig_str:>5}"
+                trend = get_trend(dev)
 
-        for i, (mac, dev) in enumerate(devs):
-            sig = dev['signal']
-            sig_str = f"{sig}" if sig is not None else "N/A"
-            c_sig = get_dbm_color(sig)
-            sig_colored = f"{c_sig}{sig_str:>5}\033[0m" if c_sig else f"{sig_str:>5}"
-            trend = get_trend(dev)
+                mn = dev['signal_min']
+                mx = dev['signal_max']
+                mn_str = f"{mn}" if mn is not None else ""
+                mx_str = f"{mx}" if mx is not None else ""
 
-            mn = dev['signal_min']
-            mx = dev['signal_max']
-            mn_str = f"{mn}" if mn is not None else ""
-            mx_str = f"{mx}" if mx is not None else ""
+                hist_signals = [s for _, s in dev['signal_history']]
+                avo_str = f"{sum(hist_signals) / len(hist_signals):.0f}" if hist_signals else ""
 
-            hist_signals = [s for _, s in dev['signal_history']]
-            avo_str = f"{sum(hist_signals) / len(hist_signals):.0f}" if hist_signals else ""
+                total_time = (dev['last_seen'] - dev['first_seen']).total_seconds()
+                if dev['event_count'] > 1:
+                    avg_int = f"{total_time / (dev['event_count'] - 1):.1f}s"
+                else:
+                    avg_int = ""
 
-            total_time = (dev['last_seen'] - dev['first_seen']).total_seconds()
-            if dev['event_count'] > 1:
-                avg_int = f"{total_time / (dev['event_count'] - 1):.1f}s"
-            else:
-                avg_int = ""
+                pattern = get_spike_pattern(dev) or ""
+                spike_count = dev['spike_count']
+                dst = dev.get('last_dst') or ""
 
-            pattern = get_spike_pattern(dev) or ""
-            spike_count = dev['spike_count']
-            dst = dev.get('last_dst') or ""
+                # Use the group key to generate the block color
+                if len(mac) >= 8 and mac != "BROADCAST":
+                    c = get_group_color(group_key)
+                    # ANSI codes add invisible chars, so we construct the padding carefully
+                    base_mac = f"{mac:<18}"
+                    mac_colored = f"{c}{base_mac[:8]}\033[0m{base_mac[8:]}"
+                else:
+                    mac_colored = f"{mac:<18}"
 
-            # Use the same grouping key (mac[3:8]) to generate the color so the block matches visually
-            color_key = mac[3:8] if len(mac) >= 8 and mac != "BROADCAST" else mac
-            if len(mac) >= 8 and mac != "BROADCAST":
-                c = get_oui_color(color_key)
-                # ANSI codes add 9 invisible chars, but we pre-pad the visible base to 18
-                base_mac = f"{mac:<18}"
-                mac_colored = f"{c}{base_mac[:8]}\033[0m{base_mac[8:]}"
-            else:
-                mac_colored = f"{mac:<18}"
-
-            lines.append(
-                f" {mac_colored}{dev['name'][:14]:<14}{sig_colored}{trend:>4}"
-                f"{mn_str:>5}{mx_str:>5}{avo_str:>5}{avg_int:>8}"
-                f"{dev['event_count']:>6}{spike_count:>5} {pattern:<16}"
-                f"{dev['last_event']:<14} {dst:<18}"
-            )
+                lines.append(
+                    f" {mac_colored}{dev['name'][:14]:<14}{sig_colored}{trend:>4}"
+                    f"{mn_str:>5}{mx_str:>5}{avo_str:>5}{avg_int:>8}"
+                    f"{dev['event_count']:>6}{spike_count:>5} {pattern:<16}"
+                    f"{dev['last_event']:<14} {dst:<18}"
+                )
+            
+            # Add an empty row between groups
+            if group_idx < len(sorted_groups) - 1:
+                lines.append("")
     else:
         lines.append("  (no traffic yet)")
 
