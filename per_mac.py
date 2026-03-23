@@ -41,6 +41,19 @@ def get_oui_color(oui):
     idx = sum(ord(c) for c in oui) % len(OUI_COLORS)
     return OUI_COLORS[idx]
 
+def get_dbm_color(sig):
+    if sig is None:
+        return ""
+    # Treat dBm as absolute proximity: 
+    # under 40 (>-40) is RED (very close alert)
+    # 40 to 60 is ORANGE/YELLOW (warning)
+    # above 60 (<-60) is GREEN (safe/far)
+    if sig > -40:
+        return "\033[91m" # Red
+    if sig >= -60:
+        return "\033[93m" # Yellow (closest to Orange in base ANSI)
+    return "\033[92m"     # Green
+
 # ── State ───────────────────────────────────────────────────────────────────
 known_aps = {}
 active_devices = {}
@@ -65,12 +78,12 @@ def ensure_mac_csv(mac):
         csv.writer(f).writerow([
             "Records", "Timestamp", "dBm", "Min", "Max",
             "Trend", "Avo", "AvgInt", "Events", "Spikes",
-            "Pattern", "Close", "Last_Event"
+            "Pattern", "Close", "Last_Event", "Receiver"
         ])
     mac_csv_initialized.add(mac)
 
 
-def append_mac_csv(mac, dev, signal, event_type):
+def append_mac_csv(mac, dev, signal, event_type, dst_mac=None):
     """Append a row to the per-MAC CSV with all computed metrics."""
     ensure_mac_csv(mac)
     now = datetime.now()
@@ -105,6 +118,7 @@ def append_mac_csv(mac, dev, signal, event_type):
             pattern,
             dev['close_count'],
             dev['last_event'],
+            dst_mac if dst_mac else ""
         ])
 
 
@@ -137,7 +151,7 @@ def keyboard_listener():
 
 
 # ── Device tracking ────────────────────────────────────────────────────────
-def update_device(mac, name, sig, event_type):
+def update_device(mac, name, sig, event_type, dst_mac=None):
     """Update or create a device entry with full signal history and spike tracking."""
     now = datetime.now()
 
@@ -159,11 +173,12 @@ def update_device(mac, name, sig, event_type):
             'close_approaches': [],
             'close_count': 0,
             'last_close_time': None,
+            'last_dst': dst_mac,
         }
         if sig is not None:
             active_devices[mac]['signal_history'].append((now, sig))
         # Write first row to per-MAC CSV
-        append_mac_csv(mac, active_devices[mac], sig, event_type)
+        append_mac_csv(mac, active_devices[mac], sig, event_type, dst_mac)
         return
 
     dev = active_devices[mac]
@@ -172,6 +187,7 @@ def update_device(mac, name, sig, event_type):
     dev['last_seen'] = now
     dev['event_count'] += 1
     dev['last_event'] = event_type
+    dev['last_dst'] = dst_mac
     if name and name != mac:
         dev['name'] = name
 
@@ -258,30 +274,34 @@ def redraw():
     lines.append(hdr)
 
     if active_devices:
-        devs = list(active_devices.items())
+        oui_groups = defaultdict(list)
+        for mac, dev in active_devices.items():
+            # Group by 2nd and 3rd bytes (mac[3:8]) to catch virtual BSSIDs (e.g. 42:37:86 and 46:37:86)
+            key = mac[3:8] if len(mac) >= 8 and mac != "BROADCAST" else mac
+            oui_groups[key].append((mac, dev))
 
-        if sort_mode == 'spikes':
-            devs.sort(key=lambda x: (x[1]['spike_count'], x[1]['last_seen']), reverse=True)
-        elif sort_mode == 'events':
-            devs.sort(key=lambda x: (x[1]['event_count'], x[1]['last_seen']), reverse=True)
-        elif sort_mode == 'max':
-            devs.sort(key=lambda x: (x[1]['signal_max'] if x[1]['signal_max'] is not None else -999, x[1]['last_seen']), reverse=True)
-        elif sort_mode == 'min':
-            devs.sort(key=lambda x: (x[1]['signal_min'] if x[1]['signal_min'] is not None else 999, x[1]['last_seen']), reverse=False)
+        sorted_groups = sorted(oui_groups.items(),
+                               key=lambda g: max(d['last_seen'] for _, d in g[1]),
+                               reverse=True)
 
-        try:
-            term_height = os.get_terminal_size().lines
-        except OSError:
-            term_height = 40
-        lines_avail = max(10, term_height - 6)
+        devs = []
+        for oui, members in sorted_groups:
+            if sort_mode == 'spikes':
+                members.sort(key=lambda x: (x[1]['spike_count'], x[1]['last_seen']), reverse=True)
+            elif sort_mode == 'events':
+                members.sort(key=lambda x: (x[1]['event_count'], x[1]['last_seen']), reverse=True)
+            elif sort_mode == 'max':
+                members.sort(key=lambda x: (x[1]['signal_max'] if x[1]['signal_max'] is not None else -999, x[1]['last_seen']), reverse=True)
+            elif sort_mode == 'min':
+                members.sort(key=lambda x: (x[1]['signal_min'] if x[1]['signal_min'] is not None else 999, x[1]['last_seen']), reverse=False)
+            
+            devs.extend(members)
 
         for i, (mac, dev) in enumerate(devs):
-            if i >= lines_avail:
-                lines.append(f"  +{len(devs) - i} more")
-                break
-
             sig = dev['signal']
             sig_str = f"{sig}" if sig is not None else "N/A"
+            c_sig = get_dbm_color(sig)
+            sig_colored = f"{c_sig}{sig_str:>5}\033[0m" if c_sig else f"{sig_str:>5}"
             trend = get_trend(dev)
 
             mn = dev['signal_min']
@@ -300,12 +320,23 @@ def redraw():
 
             pattern = get_spike_pattern(dev) or ""
             spike_count = dev['spike_count']
+            dst = dev.get('last_dst') or ""
+
+            # Use the same grouping key (mac[3:8]) to generate the color so the block matches visually
+            color_key = mac[3:8] if len(mac) >= 8 and mac != "BROADCAST" else mac
+            if len(mac) >= 8 and mac != "BROADCAST":
+                c = get_oui_color(color_key)
+                # ANSI codes add 9 invisible chars, but we pre-pad the visible base to 18
+                base_mac = f"{mac:<18}"
+                mac_colored = f"{c}{base_mac[:8]}\033[0m{base_mac[8:]}"
+            else:
+                mac_colored = f"{mac:<18}"
 
             lines.append(
-                f" {mac:<18}{dev['name'][:14]:<14}{sig_str:>5}{trend:>4}"
+                f" {mac_colored}{dev['name'][:14]:<14}{sig_colored}{trend:>4}"
                 f"{mn_str:>5}{mx_str:>5}{avo_str:>5}{avg_int:>8}"
                 f"{dev['event_count']:>6}{spike_count:>5} {pattern:<16}"
-                f"{dev['last_event']:<14}"
+                f"{dev['last_event']:<14} {dst:<18}"
             )
     else:
         lines.append("  (no traffic yet)")
