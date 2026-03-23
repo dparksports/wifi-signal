@@ -2,7 +2,7 @@
 """PER-MAC CSV LOGGER — Writes one CSV per MAC address with computed metrics + compact dashboard."""
 from scapy.all import sniff, Dot11Beacon, Dot11
 from wifi_common import (IFACE, TARGET_MAC, extract_signal, ensure_monitor_mode,
-                         start_hopper, SPIKE_THRESHOLD, mac_oui)
+                         start_hopper, SPIKE_THRESHOLD, mac_oui, oui_lookup)
 import sys
 import os
 import csv
@@ -313,7 +313,7 @@ def redraw():
         f"Logs:{MAC_LOG_DIR}/"
     )
 
-    hdr = (f" {'MAC':<18}{'Name':<14}{'dBm':>5}{'Trd':>4}"
+    hdr = (f" {'MAC':<18}{'Name':<14}{'Vendor':<10}{'dBm':>5}{'Trd':>4}"
            f"{'Min':>5}{'Max':>5}{'Avg':>5}{'Int(s)':>8}"
            f"{'Evts':>6}{'Spik':>5} {'Pattern':<16}{'Motion':<10}"
            f"{'LastEvent':<14} {'Source':<18}{'Destination':<18}")
@@ -365,6 +365,9 @@ def redraw():
                 dst = dev.get('last_dst') or ""
                 if dst == "ff:ff:ff:ff:ff:ff": dst = "ff"
 
+                # OUI vendor lookup
+                vendor = oui_lookup(mac) or ""
+
                 # Use the group key to generate the block color
                 if len(mac) >= 8 and mac != "BROADCAST":
                     c = get_group_color(group_key)
@@ -375,7 +378,7 @@ def redraw():
                     mac_colored = f"{mac:<18}"
 
                 lines.append(
-                    f" {mac_colored}{dev['name'][:14]:<14}{sig_colored}{trend:>4}"
+                    f" {mac_colored}{dev['name'][:14]:<14}{vendor:<10}{sig_colored}{trend:>4}"
                     f"{mn_str:>5}{mx_str:>5}{avo_str:>5}{avg_int:>8}"
                     f"{dev['event_count']:>6}{spike_count:>5} {pattern:<16}{motion_str}"
                     f"{dev['last_event']:<14} {src:<18}{dst:<18}"
