@@ -74,6 +74,15 @@ mac_csv_initialized = set()  # Track which MAC CSVs have headers written
 def safe_mac_filename(mac):
     """Convert MAC address to a safe filename: 3c:84:6a:66:94:49 -> 3c-84-6a-66-94-49.csv"""
     return mac.replace(":", "-") + ".csv"
+def chown_to_user(filepath):
+    """If running as sudo, change ownership to the original user."""
+    sudo_uid = os.environ.get('SUDO_UID')
+    sudo_gid = os.environ.get('SUDO_GID')
+    if sudo_uid and sudo_gid:
+        try:
+            os.chown(filepath, int(sudo_uid), int(sudo_gid))
+        except Exception:
+            pass
 
 
 def ensure_mac_csv(mac):
@@ -81,6 +90,8 @@ def ensure_mac_csv(mac):
     if mac in mac_csv_initialized:
         return
     os.makedirs(MAC_LOG_DIR, exist_ok=True)
+    chown_to_user(MAC_LOG_DIR)
+    
     filepath = os.path.join(MAC_LOG_DIR, safe_mac_filename(mac))
     with open(filepath, mode='w', newline='') as f:
         csv.writer(f).writerow([
@@ -88,6 +99,7 @@ def ensure_mac_csv(mac):
             "Trend", "Avo", "AvgInt", "Events", "Spikes",
             "Pattern", "Close", "Last_Event", "Source", "Destination", "Motion"
         ])
+    chown_to_user(filepath)
     mac_csv_initialized.add(mac)
 
 
@@ -481,6 +493,7 @@ def packet_handler(pkt):
 if __name__ == "__main__":
     ensure_monitor_mode(IFACE)
     os.makedirs(MAC_LOG_DIR, exist_ok=True)
+    chown_to_user(MAC_LOG_DIR)
     print(f"Starting per-MAC logger on {IFACE}...")
     print(f"Per-MAC CSVs → {MAC_LOG_DIR}/")
     start_hopper(IFACE)
