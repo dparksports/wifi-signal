@@ -13,3 +13,6 @@ __pycache__/
 .DS_Store
 Thumbs.db
 target_events_*.csv
+single_*.csv
+peer_*.csv
+nearby_wifi_*.csv
