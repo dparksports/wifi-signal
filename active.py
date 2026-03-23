@@ -7,6 +7,10 @@ import sys
 import os
 import csv
 import math
+import threading
+import termios
+import tty
+import signal
 from datetime import datetime
 from collections import defaultdict, deque
 
@@ -32,6 +36,34 @@ CSV_SINGLE = f"single_{SESSION_TIME}.csv"
 CLOSE_APPROACH_THRESHOLD = -50  # dBm — anything stronger is "close"
 SIGNAL_HISTORY_SIZE = 20        # Rolling buffer of signal readings per device
 PERIODIC_TOLERANCE = 0.35       # std/mean ratio below this = periodic
+
+sort_mode = 'spikes'  # default: 'spikes', 'events', 'max', 'min'
+
+def keyboard_listener():
+    global sort_mode
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setraw(sys.stdin.fileno())
+        while True:
+            ch = sys.stdin.read(1).lower()
+            if ch == 's':
+                sort_mode = 'spikes'
+                redraw()
+            elif ch == 'e':
+                sort_mode = 'events'
+                redraw()
+            elif ch == 'm':
+                sort_mode = 'max'
+                redraw()
+            elif ch == 'i':
+                sort_mode = 'min'
+                redraw()
+            elif ch == '\x03':  # Ctrl+C
+                os.kill(os.getpid(), signal.SIGINT)
+                break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 # State
 known_aps = {}       # BSSID -> ssid (for name resolution)
@@ -184,7 +216,7 @@ def redraw():
     lines.append("\033[2J\033[H")
     lines.append(f"{'='*120}")
     lines.append(f" ACTIVE DEVICES | Pkts: {total_packets[0]} | Devices: {len(active_devices)} | Target ({TARGET_MAC}): {target_status} | {now.strftime('%H:%M:%S')}")
-    lines.append(f" Single CSV: {CSV_SINGLE}  |  Peer CSV: {CSV_PEER}")
+    lines.append(f" SORT: [{sort_mode.upper()}] (Press 's'=Spikes, 'e'=Events, 'm'=Max, 'i'=Min)  |  Single CSV: {CSV_SINGLE}")
     lines.append(f"{'='*120}")
 
     hdr = (f"   {'MAC':<18} {'Name':<16} {'dBm':>4} {'Trd':>3} "
@@ -213,7 +245,16 @@ def redraw():
         for oui, members in sorted_groups:
             if lines_used >= lines_avail:
                 break
-            members.sort(key=lambda x: (x[1]['spike_count'], x[1]['last_seen']), reverse=True)
+            
+            if sort_mode == 'spikes':
+                members.sort(key=lambda x: (x[1]['spike_count'], x[1]['last_seen']), reverse=True)
+            elif sort_mode == 'events':
+                members.sort(key=lambda x: (x[1]['event_count'], x[1]['last_seen']), reverse=True)
+            elif sort_mode == 'max':
+                members.sort(key=lambda x: (x[1]['signal_max'] if x[1]['signal_max'] is not None else -999, x[1]['last_seen']), reverse=True)
+            elif sort_mode == 'min':
+                members.sort(key=lambda x: (x[1]['signal_min'] if x[1]['signal_min'] is not None else 999, x[1]['last_seen']), reverse=False)
+
             for mac, dev in members:
                 if lines_used >= lines_avail:
                     break
@@ -349,15 +390,15 @@ def packet_handler(pkt):
     if total_packets[0] % 200 == 0:
         redraw()
 
-    # Quietly map beacons for name resolution
+    # Quietly map beacons for name resolution, but also process them
     if pkt.haslayer(Dot11Beacon):
         bssid = str(pkt.addr3).lower() if pkt.addr3 else ""
         ssid = pkt.info.decode("utf-8", errors="ignore") or "<Hidden>"
         if bssid:
             known_aps[bssid] = ssid
-        return
+        # We no longer return here. Downstream MGMT will catch subtype 8.
 
-    # Non-beacon frames
+    # Frame processing
     src_mac = str(pkt.addr2).lower() if pkt.addr2 else "unknown"
     dst_mac = str(pkt.addr1).lower() if pkt.addr1 else "unknown"
     bssid = str(pkt.addr3).lower() if pkt.addr3 else ""
@@ -379,8 +420,10 @@ def packet_handler(pkt):
     elif pkt.type == 0:  # Management
         frame_type = "MGMT"
         event_type = {0: "ASSOC_REQ", 1: "ASSOC_RESP", 2: "REASSOC_REQ", 3: "REASSOC_RESP",
-                      4: "PROBE_REQ", 5: "PROBE_RESP", 10: "DISASSOC", 11: "AUTH",
+                      4: "PROBE_REQ", 5: "PROBE_RESP", 8: "BEACON", 10: "DISASSOC", 11: "AUTH",
                       12: "DEAUTH"}.get(pkt.subtype, f"MGMT_SUB{pkt.subtype}")
+        # Only log to CSV periodically for beacons to save disk, or just log all?
+        # Let's log them all to stay truthful to the prompt
         log_this = True
     elif pkt.type == 1:  # Control
         frame_type = "CTRL"
@@ -411,6 +454,11 @@ if __name__ == "__main__":
     ensure_monitor_mode(IFACE)
     print(f"Starting active device monitor on {IFACE}...")
     start_hopper(IFACE)
+    
+    # Start keyboard listener thread for live sorting
+    kb_thread = threading.Thread(target=keyboard_listener, daemon=True)
+    kb_thread.start()
+    
     redraw()
 
     try:
