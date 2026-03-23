@@ -171,11 +171,11 @@ def redraw():
     lines.append(f" Single CSV: {CSV_SINGLE}  |  Peer CSV: {CSV_PEER}")
     lines.append(f"{'='*120}")
 
-    hdr = (f"  {'MAC':<18} {'Name':<16} {'dBm':>4} {'Trd':>3} "
+    hdr = (f"{' ' * 3}{'OUI Grp':<9} {'MAC':<18} {'Name':<16} {'dBm':>4} {'Trd':>3} "
            f"{'[Min..Max]':>12} {'Ago':>5} {'AvgInt':>7} {'Evts':>5} "
            f"{'Spikes':>6} {'Pattern':<16} {'Close':>5} {'Last Event':<12}")
     lines.append(hdr)
-    lines.append(f"  {'-'*140}")
+    lines.append(f"   {'-'*136}")
 
     if active_devices:
         # Group by OUI, sort groups by most recent activity
@@ -189,7 +189,7 @@ def redraw():
 
         for oui, members in sorted_groups:
             members.sort(key=lambda x: x[1]['last_seen'], reverse=True)
-            lines.append(f"  ┌ [{oui}]")
+            first_in_group = True
             for mac, dev in members:
                 sig = dev['signal']
                 sig_str = f"{sig}" if sig is not None else "N/A"
@@ -226,8 +226,14 @@ def redraw():
                 else:
                     prefix = "   "
 
+                if first_in_group:
+                    oui_label = f"\033[96m{oui:<9}\033[0m"
+                else:
+                    oui_label = " " * 9
+                first_in_group = False
+
                 lines.append(
-                    f"{prefix}{'':<1} {mac:<18} {dev['name'][:16]:<16} {sig_str:>4} "
+                    f"{prefix}{oui_label} {mac:<18} {dev['name'][:16]:<16} {sig_str:>4} "
                     f"{trend:>3} {range_str:>12} {ago_str:>5} {avg_int:>7} "
                     f"{dev['event_count']:>5} {spike_count:>6} {pattern:<16} "
                     f"{close_count:>5} {dev['last_event']:<12}"
@@ -257,6 +263,44 @@ def redraw():
     lines.append(f"{'='*120}")
     sys.stdout.write("\n".join(lines) + "\n")
     sys.stdout.flush()
+
+
+def export_summary_csv():
+    """Export the full computed dashboard state to a summary CSV for offline review."""
+    now = datetime.now()
+    filename = f"summary_{SESSION_TIME}.csv"
+    with open(filename, mode='w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(["MAC", "OUI", "Name", "Current_dBm", "Trend",
+                         "Min_dBm", "Max_dBm", "First_Seen", "Last_Seen",
+                         "Ago_Seconds", "Event_Count", "Avg_Interval_s",
+                         "Last_Event", "Spike_Count", "Spike_Pattern",
+                         "Close_Approaches", "Last_Close_Time", "Signal_History"])
+        for mac, dev in sorted(active_devices.items(), key=lambda x: x[1]['last_seen'], reverse=True):
+            trend = get_trend(dev)
+            pattern = get_spike_pattern(dev) or ""
+            ago = (now - dev['last_seen']).total_seconds()
+            total_time = (dev['last_seen'] - dev['first_seen']).total_seconds()
+            avg_int = total_time / (dev['event_count'] - 1) if dev['event_count'] > 1 else None
+            # Signal history as compact string: "ts1:sig1|ts2:sig2|..."
+            hist_str = "|".join(f"{t.strftime('%H:%M:%S')}:{s}" for t, s in dev['signal_history'])
+            last_close = dev['last_close_time'].strftime('%H:%M:%S') if dev['last_close_time'] else ""
+
+            writer.writerow([
+                mac, mac_oui(mac), dev['name'], dev['signal'], trend,
+                dev['signal_min'], dev['signal_max'],
+                dev['first_seen'].strftime('%H:%M:%S'),
+                dev['last_seen'].strftime('%H:%M:%S'),
+                f"{ago:.0f}",
+                dev['event_count'],
+                f"{avg_int:.1f}" if avg_int else "",
+                dev['last_event'],
+                dev['spike_count'], pattern,
+                dev['close_count'], last_close,
+                hist_str,
+            ])
+    print(f"\n  Summary exported to: {filename}")
+    return filename
 
 
 def resolve_name(mac):
@@ -343,6 +387,7 @@ if __name__ == "__main__":
         sniff(iface=IFACE, prn=packet_handler, store=0)
     except KeyboardInterrupt:
         redraw()
-        print("\nStopped.")
+        export_summary_csv()
+        print("Stopped.")
     except PermissionError:
         print("Permission denied! Run with 'sudo'.")
