@@ -310,7 +310,7 @@ def redraw():
     else:
         lines.append("  (no traffic yet)")
 
-    sys.stdout.write("\n".join(lines) + "\n")
+    sys.stdout.write("\r\n".join(lines) + "\r\n")
     sys.stdout.flush()
 
 
