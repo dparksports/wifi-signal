@@ -7,7 +7,7 @@ import time
 import threading
 
 IFACE = "wlx00c0ca846942"
-TARGET_MAC = "26:4c:ab:ae:fb:25".lower()
+TARGET_MAC = "26:4c:ab:4e:fb:25".lower()
 SPIKE_THRESHOLD = 8  # dBm jump that counts as a "spike"
 
 

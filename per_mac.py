@@ -45,7 +45,7 @@ def get_group_key(mac, name):
     """Extract a common prefix to group related APs (e.g. 'Network' and 'Network_EXT')."""
     if not name or name == mac or name in ("BROADCAST", "TARGET", "unknown", "<Hidden>"):
         return mac[3:8] if len(mac) >= 8 and mac != "BROADCAST" else mac
-    base_name = re.sub(r'(_EXT|-guest|-5G|-2\.4G|_5G2|_2G| 5G)$', '', name, flags=re.IGNORECASE)
+    base_name = re.sub(r'([-_]EXT|[-_]guest|[-_]5G|[-_]2\.4G|[_]5G2| 5G)$', '', name, flags=re.IGNORECASE)
     return base_name.lower()
 
 def get_dbm_color(sig):
@@ -64,6 +64,7 @@ def get_dbm_color(sig):
 # ── State ───────────────────────────────────────────────────────────────────
 known_aps = {}
 active_devices = {}
+mobile_devices = {}  # destination MACs not in known_aps
 packet_counts = {}
 total_packets = [0]
 last_dbm = [None]
@@ -85,12 +86,12 @@ def ensure_mac_csv(mac):
         csv.writer(f).writerow([
             "Records", "Timestamp", "dBm", "Min", "Max",
             "Trend", "Avo", "AvgInt", "Events", "Spikes",
-            "Pattern", "Close", "Last_Event", "Receiver"
+            "Pattern", "Close", "Last_Event", "Source", "Destination"
         ])
     mac_csv_initialized.add(mac)
 
 
-def append_mac_csv(mac, dev, signal, event_type, dst_mac=None):
+def append_mac_csv(mac, dev, signal, event_type, src_mac=None, dst_mac=None):
     """Append a row to the per-MAC CSV with all computed metrics."""
     ensure_mac_csv(mac)
     now = datetime.now()
@@ -125,6 +126,7 @@ def append_mac_csv(mac, dev, signal, event_type, dst_mac=None):
             pattern,
             dev['close_count'],
             dev['last_event'],
+            src_mac if src_mac else "",
             dst_mac if dst_mac else ""
         ])
 
@@ -145,7 +147,7 @@ def keyboard_listener():
 
 
 # ── Device tracking ────────────────────────────────────────────────────────
-def update_device(mac, name, sig, event_type, dst_mac=None):
+def update_device(mac, name, sig, event_type, src_mac=None, dst_mac=None):
     """Update or create a device entry with full signal history and spike tracking."""
     now = datetime.now()
 
@@ -167,12 +169,13 @@ def update_device(mac, name, sig, event_type, dst_mac=None):
             'close_approaches': [],
             'close_count': 0,
             'last_close_time': None,
+            'last_src': src_mac,
             'last_dst': dst_mac,
         }
         if sig is not None:
             active_devices[mac]['signal_history'].append((now, sig))
         # Write first row to per-MAC CSV
-        append_mac_csv(mac, active_devices[mac], sig, event_type, dst_mac)
+        append_mac_csv(mac, active_devices[mac], sig, event_type, src_mac, dst_mac)
         return
 
     dev = active_devices[mac]
@@ -181,6 +184,7 @@ def update_device(mac, name, sig, event_type, dst_mac=None):
     dev['last_seen'] = now
     dev['event_count'] += 1
     dev['last_event'] = event_type
+    dev['last_src'] = src_mac
     dev['last_dst'] = dst_mac
     if name and name != mac:
         dev['name'] = name
@@ -209,7 +213,7 @@ def update_device(mac, name, sig, event_type, dst_mac=None):
                 dev['last_close_time'] = now
 
     # Append row to per-MAC CSV
-    append_mac_csv(mac, dev, sig, event_type)
+    append_mac_csv(mac, dev, sig, event_type, src_mac, dst_mac)
 
 
 # ── Analytics ──────────────────────────────────────────────────────────────
@@ -262,9 +266,9 @@ def redraw():
     )
 
     hdr = (f" {'MAC':<18}{'Name':<14}{'dBm':>5}{'Trd':>4}"
-           f"{'Min':>5}{'Max':>5}{'Avo':>5}{'AvgInt':>8}"
-           f"{'Evts':>6}{'Spk':>5}{'Pattern':<17}"
-           f"{'Last Event':<14}")
+           f"{'Min':>5}{'Max':>5}{'Avg':>5}{'Int(s)':>8}"
+           f"{'Evts':>6}{'Spik':>5} {'Pattern':<16}"
+           f"{'LastEvent':<14} {'Source':<18}{'Destination':<18}")
     lines.append(hdr)
 
     if active_devices:
@@ -306,7 +310,10 @@ def redraw():
 
                 pattern = get_spike_pattern(dev) or ""
                 spike_count = dev['spike_count']
+                src = dev.get('last_src') or ""
+                if src == "ff:ff:ff:ff:ff:ff": src = "ff"
                 dst = dev.get('last_dst') or ""
+                if dst == "ff:ff:ff:ff:ff:ff": dst = "ff"
 
                 # Use the group key to generate the block color
                 if len(mac) >= 8 and mac != "BROADCAST":
@@ -321,7 +328,7 @@ def redraw():
                     f" {mac_colored}{dev['name'][:14]:<14}{sig_colored}{trend:>4}"
                     f"{mn_str:>5}{mx_str:>5}{avo_str:>5}{avg_int:>8}"
                     f"{dev['event_count']:>6}{spike_count:>5} {pattern:<16}"
-                    f"{dev['last_event']:<14} {dst:<18}"
+                    f"{dev['last_event']:<14} {src:<18}{dst:<18}"
                 )
             
             # Add an empty row between groups
@@ -329,6 +336,24 @@ def redraw():
                 lines.append("")
     else:
         lines.append("  (no traffic yet)")
+
+    # ── Mobile Devices section ──────────────────────────────────────────────
+    # Filter out any dst MACs that have since been resolved as APs
+    mobile_macs = {m: d for m, d in mobile_devices.items() if m not in known_aps}
+    if mobile_macs:
+        lines.append("")
+        lines.append(f" \033[1m── Mobile Devices ({len(mobile_macs)}) ──\033[0m")
+        lines.append(f" {'MAC':<18}{'Pkts':>6}  {'Last Src':<18}{'Last Event':<14}{'Age':>8}")
+        top_mobiles = sorted(mobile_macs.items(), key=lambda x: x[1]['last_seen'], reverse=True)[:10]
+        for mac, info in top_mobiles:
+            age = (now - info['last_seen']).total_seconds()
+            if age < 60:
+                age_str = f"{age:.0f}s"
+            else:
+                age_str = f"{age/60:.1f}m"
+            lines.append(
+                f" {mac:<18}{info['count']:>6}  {info['last_src']:<18}{info['last_event']:<14}{age_str:>8}"
+            )
 
     sys.stdout.write("\r\n".join(lines) + "\r\n")
     sys.stdout.flush()
@@ -392,7 +417,17 @@ def packet_handler(pkt):
     name = resolve_name(bssid or src_mac)
 
     if log_this:
-        update_device(src_mac, name, sig, event_type)
+        update_device(src_mac, name, sig, event_type, src_mac, dst_mac)
+        # Track destination MAC as a mobile device if it's not a known AP
+        if dst_mac and dst_mac not in ("unknown", "ff:ff:ff:ff:ff:ff") and dst_mac not in known_aps:
+            now = datetime.now()
+            if dst_mac not in mobile_devices:
+                mobile_devices[dst_mac] = {'first_seen': now, 'last_seen': now, 'count': 1, 'last_src': src_mac, 'last_event': event_type}
+            else:
+                mobile_devices[dst_mac]['last_seen'] = now
+                mobile_devices[dst_mac]['count'] += 1
+                mobile_devices[dst_mac]['last_src'] = src_mac
+                mobile_devices[dst_mac]['last_event'] = event_type
 
     # Target-specific tracking
     if TARGET_MAC in [src_mac, dst_mac, bssid]:
@@ -401,7 +436,7 @@ def packet_handler(pkt):
         if src_mac == TARGET_MAC:
             pass  # already handled above
         else:
-            update_device(TARGET_MAC, "TARGET", sig, event_type)
+            update_device(TARGET_MAC, "TARGET", sig, event_type, src_mac, dst_mac)
 
 
 # ── Main ───────────────────────────────────────────────────────────────────
