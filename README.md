@@ -71,6 +71,8 @@ Edit the constants at the top of `wifi_common.py`:
 | `active.py` | Simpler active device scanner |
 | `wifi_common.py` | Shared config, OUI lookup, signal extraction |
 
-## License
+---
 
-Apache 2.0
+Copyright © 2026 Dan Park.
+Released under the [Apache License 2.0](LICENSE).
+Made with ❤️ in California.
