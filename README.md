@@ -15,11 +15,13 @@ Real-time WiFi traffic monitoring dashboard with per-device signal tracking, SSI
 ## Requirements
 
 ```
-sudo apt install aircrack-ng
-pip install scapy
+pip install scapy          # or: pip install -r requirements.txt
 ```
 
-A monitor-mode capable WiFi adapter is required.
+A monitor-mode capable WiFi adapter is required. The scripts flip the interface
+into monitor mode themselves via `ip`/`iw` (iproute2, standard on Ubuntu/Debian);
+`aircrack-ng` is optional, only suggested for `airmon-ng check kill` if other
+processes interfere.
 
 ## Usage
 
@@ -41,9 +43,12 @@ Edit the constants at the top of `wifi_common.py`:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `IFACE` | `wlx00c0ca846942` | WiFi adapter interface name |
-| `TARGET_MAC` | `26:4c:ab:4e:fb:25` | Specific MAC to highlight |
+| `IFACE` | *(the author's USB adapter — edit it)* | WiFi adapter interface name |
+| `TARGET_MAC` | *(the author's watched device — edit it)* | Specific MAC to highlight |
 | `SPIKE_THRESHOLD` | `8` | dBm jump to count as a spike |
+
+The committed `IFACE`/`TARGET_MAC` values are the author's own adapter and
+target, kept out of this README on purpose — set them to yours before running.
 
 ## Dashboard Columns
 
@@ -51,6 +56,7 @@ Edit the constants at the top of `wifi_common.py`:
 |--------|-------------|
 | MAC | Device MAC address (first 8 chars colored by SSID group) |
 | Name | Resolved SSID or AP name |
+| Vendor | OUI-based manufacturer lookup |
 | dBm | Current signal strength (color-coded by proximity) |
 | Trd | Signal trend arrow (↑ rising, ↓ falling, → stable) |
 | Min/Max | Signal range seen |
@@ -59,6 +65,7 @@ Edit the constants at the top of `wifi_common.py`:
 | Evts | Total event count |
 | Spik | Spike count |
 | Pattern | Detected periodic spike pattern |
+| Motion | Motion inference from signal dynamics |
 | LastEvent | Packet type (BEACON, PROBE_REQ, etc.) |
 | Source | Transmitter MAC |
 | Destination | Receiver MAC (`ff` = broadcast) |
@@ -69,7 +76,22 @@ Edit the constants at the top of `wifi_common.py`:
 |------|---------|
 | `per_mac.py` | Main dashboard + per-device CSV logger |
 | `active.py` | Simpler active device scanner |
+| `broadcast.py` | Passive beacon/AP monitoring dashboard |
+| `wifi_monitor.py` | Continuous 2.4 GHz channel-hopping event sniffer |
+| `qos_null_monitor.py` | Targeted QoS Null frame listener |
+| `detector.py` / `slow-detector.py` | High-rate and low-rate sensing-stream detectors |
+| `activity_detector.py` | CSI activity-detection **template** (needs CSI firmware such as Nexmon or the ESP32 CSI tool — inert on a stock adapter) |
+| `esp-hunter.py` / `esp-plot.py` | RF-proximity device hunter and its log plotter |
+| `scan_wifi.py` | Active SSID scan via `pywifi` (the only script needing it) |
+| `event.py` / `analyze_events.py` | Event logger and CSV session summariser |
 | `wifi_common.py` | Shared config, OUI lookup, signal extraction |
+
+## Validation status
+
+These are informal experiments, not a validated detector: the repository
+commits no capture or run output demonstrating detection against a real
+Wi-Fi sensing transmitter, so treat the dashboard's readings and the
+detectors' alerts as investigation aids, not ground truth.
 
 ---
 
